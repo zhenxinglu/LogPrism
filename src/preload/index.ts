@@ -104,6 +104,9 @@ const api = {
   getAppVersion: async (): Promise<string> => {
     return ipcRenderer.invoke('get-app-version')
   },
+  setWindowTitle: async (title: string): Promise<boolean> => {
+    return ipcRenderer.invoke('set-window-title', title)
+  },
   testRemoteConnection: async (config: any): Promise<{ success: boolean; message?: string }> => {
     return ipcRenderer.invoke('ssh:test', config)
   },
@@ -124,11 +127,11 @@ const api = {
   }> => {
     return ipcRenderer.invoke('ssh:list-dir', config, dirPath)
   },
-  connectRemoteLog: async (config: any): Promise<boolean> => {
-    return ipcRenderer.invoke('ssh:connect', config)
+  connectRemoteLog: async (tabId: string, config: any): Promise<boolean> => {
+    return ipcRenderer.invoke('ssh:connect', tabId, config)
   },
-  disconnectRemoteLog: async (): Promise<boolean> => {
-    return ipcRenderer.invoke('ssh:disconnect')
+  disconnectRemoteLog: async (tabId?: string): Promise<boolean> => {
+    return ipcRenderer.invoke('ssh:disconnect', tabId)
   },
   getRemoteProfiles: async (): Promise<any[]> => {
     return ipcRenderer.invoke('ssh:get-profiles')
@@ -136,7 +139,7 @@ const api = {
   saveRemoteProfiles: async (profiles: any[]): Promise<boolean> => {
     return ipcRenderer.invoke('ssh:save-profiles', profiles)
   },
-  onRemoteLogData: (callback: (data: { data: string }) => void): (() => void) => {
+  onRemoteLogData: (callback: (data: { tabId: string; data: string }) => void): (() => void) => {
     const listener = (_event: any, data: any): void => callback(data)
     ipcRenderer.on('remote-log-data', listener)
     return (): void => {
@@ -145,6 +148,7 @@ const api = {
   },
   onRemoteLogStatus: (
     callback: (data: {
+      tabId: string
       status: 'connecting' | 'connected' | 'disconnected' | 'error'
       message?: string
       host?: string

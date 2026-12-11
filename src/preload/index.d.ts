@@ -52,6 +52,7 @@ declare global {
       quitAndInstall: () => Promise<any>
       onUpdaterEvent: (channel: string, callback: (data: any) => void) => () => void
       getAppVersion: () => Promise<string>
+      setWindowTitle: (title: string) => Promise<boolean>
       testRemoteConnection: (config: any) => Promise<{ success: boolean; message?: string }>
       listRemoteDirectory: (
         config: any,
@@ -68,13 +69,14 @@ declare global {
         }>
         error?: string
       }>
-      connectRemoteLog: (config: any) => Promise<boolean>
-      disconnectRemoteLog: () => Promise<boolean>
+      connectRemoteLog: (tabId: string, config: any) => Promise<boolean>
+      disconnectRemoteLog: (tabId?: string) => Promise<boolean>
       getRemoteProfiles: () => Promise<any[]>
       saveRemoteProfiles: (profiles: any[]) => Promise<boolean>
-      onRemoteLogData: (callback: (data: { data: string }) => void) => () => void
+      onRemoteLogData: (callback: (data: { tabId: string; data: string }) => void) => () => void
       onRemoteLogStatus: (
         callback: (data: {
+          tabId: string
           status: 'connecting' | 'connected' | 'disconnected' | 'error'
           message?: string
           host?: string

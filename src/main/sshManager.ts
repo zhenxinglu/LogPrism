@@ -1,5 +1,6 @@
-import { Client, ConnectConfig } from 'ssh2'
-import { WebContents } from 'electron'
+import { Client, type ClientChannel, type ConnectConfig } from 'ssh2'
+import type { WebContents } from 'electron'
+import { StringDecoder } from 'string_decoder'
 
 export interface SshConfig {
   id?: string
@@ -25,27 +26,44 @@ export interface RemoteFileItem {
 }
 
 export interface SshStatusEvent {
+  tabId: string
   status: 'connecting' | 'connected' | 'disconnected' | 'error'
   message?: string
   host?: string
   remotePath?: string
 }
 
-class SshManager {
-  private client: Client | null = null
-  private stream: any = null
-  private activeConfig: SshConfig | null = null
-  private isIntentionallyDisconnected = false
+export interface SshDataEvent {
+  tabId: string
+  data: string
+}
+
+interface SshSession {
+  tabId: string
+  client: Client
+  stream: ClientChannel | null
+  config: SshConfig
+  isIntentionallyDisconnected: boolean
+  hasTerminated: boolean
+}
+
+export class SshManager {
+  private sessions = new Map<string, SshSession>()
 
   /**
    * Build ssh2 connect configuration object
    */
-  private buildConnectConfig(config: SshConfig): ConnectConfig {
+  private buildConnectConfig(config: SshConfig, enableKeepalive = false): ConnectConfig {
     const connConfig: ConnectConfig = {
       host: config.host,
       port: config.port || 22,
       username: config.username,
       readyTimeout: 10000
+    }
+
+    if (enableKeepalive) {
+      connConfig.keepaliveInterval = 15000
+      connConfig.keepaliveCountMax = 3
     }
 
     if (config.authType === 'password') {
@@ -58,6 +76,38 @@ class SshManager {
     }
 
     return connConfig
+  }
+
+  /**
+   * Check whether the given session is still the active session for its tab
+   */
+  private isCurrentSession(tabId: string, session: SshSession): boolean {
+    return this.sessions.get(tabId) === session
+  }
+
+  /**
+   * Safely close stream and client resources for a session
+   */
+  private closeSessionResources(session: SshSession): void {
+    if (session.stream) {
+      try {
+        session.stream.signal('TERM')
+      } catch {
+        // Ignore if server does not support signal requests
+      }
+      try {
+        session.stream.close()
+      } catch {
+        // Ignore close errors
+      }
+      session.stream = null
+    }
+
+    try {
+      session.client.end()
+    } catch {
+      // Ignore client end errors
+    }
   }
 
   /**
@@ -96,27 +146,87 @@ class SshManager {
             resolve({ success: false, message: err.message || String(err) })
           }
         })
-        .connect(this.buildConnectConfig(config))
+
+      try {
+        testClient.connect(this.buildConnectConfig(config))
+      } catch (err) {
+        if (!isSettled) {
+          isSettled = true
+          clearTimeout(timer)
+          resolve({
+            success: false,
+            message: err instanceof Error ? err.message : String(err)
+          })
+        }
+      }
     })
   }
 
   /**
-   * Connect to SSH server and start tailing the specified log file
+   * Connect to SSH server and start tailing the specified log file for a specific tab
    */
-  public connectAndTail(config: SshConfig, webContents: WebContents): void {
-    this.disconnect()
+  public connectAndTail(tabId: string, config: SshConfig, webContents: WebContents): void {
+    if (!tabId) {
+      console.error('connectAndTail called without a valid tabId')
+      return
+    }
 
-    this.activeConfig = config
-    this.isIntentionallyDisconnected = false
-    this.client = new Client()
+    // Disconnect only an existing session bound to the same tabId
+    this.disconnect(tabId)
 
-    const emitStatus = (event: SshStatusEvent): void => {
+    const client = new Client()
+    const session: SshSession = {
+      tabId,
+      client,
+      stream: null,
+      config,
+      isIntentionallyDisconnected: false,
+      hasTerminated: false
+    }
+    this.sessions.set(tabId, session)
+
+    const cleanupDeadSession = (): void => {
+      if (this.isCurrentSession(tabId, session)) {
+        this.sessions.delete(tabId)
+      }
+      this.closeSessionResources(session)
+    }
+
+    const emitStatus = (event: Omit<SshStatusEvent, 'tabId'>): void => {
+      if (!this.isCurrentSession(tabId, session) || session.isIntentionallyDisconnected) {
+        return
+      }
       try {
-        if (!webContents.isDestroyed()) {
-          webContents.send('remote-log-status', event)
+        if (webContents.isDestroyed()) {
+          this.disconnect(tabId)
+          return
         }
+        webContents.send('remote-log-status', {
+          tabId,
+          ...event
+        } satisfies SshStatusEvent)
       } catch (err) {
-        console.error('Failed to send SSH status:', err)
+        console.error(`Failed to send SSH status for tab ${tabId}:`, err)
+        this.disconnect(tabId)
+      }
+    }
+
+    const emitData = (data: string): void => {
+      if (!data || !this.isCurrentSession(tabId, session) || session.isIntentionallyDisconnected) {
+        return
+      }
+      try {
+        if (webContents.isDestroyed()) {
+          this.disconnect(tabId)
+          return
+        }
+        webContents.send('remote-log-data', {
+          tabId,
+          data
+        } satisfies SshDataEvent)
+      } catch (error) {
+        console.error(`Failed to send remote log chunk for tab ${tabId}:`, error)
+        this.disconnect(tabId)
       }
     }
 
@@ -126,8 +236,16 @@ class SshManager {
       remotePath: config.remotePath
     })
 
-    this.client
+    const stdoutDecoder = new StringDecoder('utf8')
+    const stderrDecoder = new StringDecoder('utf8')
+
+    client
       .on('ready', () => {
+        if (!this.isCurrentSession(tabId, session) || session.isIntentionallyDisconnected) {
+          this.closeSessionResources(session)
+          return
+        }
+
         emitStatus({
           status: 'connected',
           host: config.host,
@@ -146,98 +264,147 @@ class SshManager {
           command = `tail -n +1 -f '${escapedPath}'`
         }
 
-        this.client?.exec(command, (err, stream) => {
-          if (err) {
-            emitStatus({
-              status: 'error',
-              message: `Failed to execute tail command: ${err.message}`
-            })
-            this.disconnect()
+        client.exec(command, (err, stream) => {
+          if (!this.isCurrentSession(tabId, session) || session.isIntentionallyDisconnected) {
+            if (stream) {
+              try {
+                stream.close()
+              } catch {
+                // ignore
+              }
+            }
             return
           }
 
-          this.stream = stream
+          if (err) {
+            session.hasTerminated = true
+            emitStatus({
+              status: 'error',
+              message: `Failed to execute tail command: ${err.message}`,
+              host: config.host,
+              remotePath: config.remotePath
+            })
+            cleanupDeadSession()
+            return
+          }
+
+          session.stream = stream
 
           stream.on('data', (chunk: Buffer) => {
-            try {
-              if (!webContents.isDestroyed()) {
-                webContents.send('remote-log-data', {
-                  data: chunk.toString('utf-8')
-                })
-              }
-            } catch (error) {
-              console.error('Failed to send remote log chunk:', error)
-            }
+            emitData(stdoutDecoder.write(chunk))
           })
 
           stream.stderr.on('data', (chunk: Buffer) => {
-            const stderrStr = chunk.toString('utf-8')
-            console.warn('SSH tail stderr:', stderrStr)
-            try {
-              if (!webContents.isDestroyed()) {
-                webContents.send('remote-log-data', {
-                  data: stderrStr
-                })
-              }
-            } catch (error) {
-              console.error('Failed to send remote log stderr chunk:', error)
-            }
+            const stderrStr = stderrDecoder.write(chunk)
+            console.warn(`SSH tail stderr (${tabId}):`, stderrStr)
+            emitData(stderrStr)
           })
 
-          stream.on('close', (code: number, signal: string) => {
-            if (!this.isIntentionallyDisconnected) {
+          stream.on('close', (code: number | null, signal: string | null) => {
+            const remainingOut = stdoutDecoder.end()
+            if (remainingOut) emitData(remainingOut)
+            const remainingErr = stderrDecoder.end()
+            if (remainingErr) emitData(remainingErr)
+
+            if (
+              !this.isCurrentSession(tabId, session) ||
+              session.isIntentionallyDisconnected ||
+              session.hasTerminated
+            ) {
+              return
+            }
+
+            session.hasTerminated = true
+            if (code !== null && code !== 0) {
+              emitStatus({
+                status: 'error',
+                message: `Remote stream exited with code ${code}${signal ? ` (signal: ${signal})` : ''}`,
+                host: config.host,
+                remotePath: config.remotePath
+              })
+            } else {
               emitStatus({
                 status: 'disconnected',
-                message: `Remote stream closed (code: ${code}, signal: ${signal})`
+                message: `Remote stream closed${signal ? ` (signal: ${signal})` : ''}`,
+                host: config.host,
+                remotePath: config.remotePath
               })
             }
+            cleanupDeadSession()
           })
         })
       })
       .on('error', (err: Error) => {
-        if (!this.isIntentionallyDisconnected) {
-          emitStatus({
-            status: 'error',
-            message: err.message || 'SSH connection error'
-          })
+        if (
+          !this.isCurrentSession(tabId, session) ||
+          session.isIntentionallyDisconnected ||
+          session.hasTerminated
+        ) {
+          return
         }
+        session.hasTerminated = true
+        emitStatus({
+          status: 'error',
+          message: err.message || 'SSH connection error',
+          host: config.host,
+          remotePath: config.remotePath
+        })
+        cleanupDeadSession()
       })
       .on('close', () => {
-        if (!this.isIntentionallyDisconnected) {
-          emitStatus({
-            status: 'disconnected',
-            message: 'SSH connection closed'
-          })
+        if (
+          !this.isCurrentSession(tabId, session) ||
+          session.isIntentionallyDisconnected ||
+          session.hasTerminated
+        ) {
+          return
         }
+        session.hasTerminated = true
+        emitStatus({
+          status: 'disconnected',
+          message: 'SSH connection closed',
+          host: config.host,
+          remotePath: config.remotePath
+        })
+        cleanupDeadSession()
       })
-      .connect(this.buildConnectConfig(config))
+
+    try {
+      client.connect(this.buildConnectConfig(config, true))
+    } catch (err) {
+      if (this.isCurrentSession(tabId, session) && !session.isIntentionallyDisconnected) {
+        session.hasTerminated = true
+        emitStatus({
+          status: 'error',
+          message: err instanceof Error ? err.message : String(err),
+          host: config.host,
+          remotePath: config.remotePath
+        })
+        cleanupDeadSession()
+      }
+    }
   }
 
   /**
-   * Disconnect active SSH session
+   * Disconnect an active SSH session for a specific tab
    */
-  public disconnect(): void {
-    this.isIntentionallyDisconnected = true
+  public disconnect(tabId: string): void {
+    const session = this.sessions.get(tabId)
+    if (!session) return
 
-    if (this.stream) {
-      try {
-        this.stream.close()
-      } catch {
-        // ignore
-      }
-      this.stream = null
+    this.sessions.delete(tabId)
+    session.isIntentionallyDisconnected = true
+    session.hasTerminated = true
+    this.closeSessionResources(session)
+  }
+
+  /**
+   * Disconnect all active SSH sessions
+   */
+  public disconnectAll(): void {
+    for (const tabId of Array.from(this.sessions.keys())) {
+      this.disconnect(tabId)
     }
-
-    if (this.client) {
-      try {
-        this.client.end()
-      } catch {
-        // ignore
-      }
-      this.client = null
-    }
-
-    this.activeConfig = null
   }
 
   /**
@@ -352,15 +519,35 @@ class SshManager {
             resolve({ success: false, error: err.message || String(err) })
           }
         })
-        .connect(this.buildConnectConfig(config))
+
+      try {
+        conn.connect(this.buildConnectConfig(config))
+      } catch (err) {
+        if (!isSettled) {
+          isSettled = true
+          clearTimeout(timer)
+          cleanup()
+          resolve({
+            success: false,
+            error: err instanceof Error ? err.message : String(err)
+          })
+        }
+      }
     })
   }
 
   /**
-   * Get active SSH config
+   * Get active SSH config for a specific tab
    */
-  public getActiveConfig(): SshConfig | null {
-    return this.activeConfig
+  public getActiveConfig(tabId: string): SshConfig | null {
+    return this.sessions.get(tabId)?.config ?? null
+  }
+
+  /**
+   * Get all currently active remote tab IDs
+   */
+  public getActiveTabIds(): string[] {
+    return Array.from(this.sessions.keys())
   }
 }
 

@@ -61,6 +61,32 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
     ]
   },
   {
+    categoryKey: 'shortcuts.categorySelection',
+    defaultCategory: 'Selection & Copy',
+    shortcuts: [
+      {
+        keys: ['Ctrl', 'C'],
+        descriptionKey: 'shortcuts.copySelection',
+        defaultDesc: 'Copy all selected log lines or highlighted word'
+      },
+      {
+        keys: ['Ctrl', 'A'],
+        descriptionKey: 'shortcuts.selectAllLines',
+        defaultDesc: 'Select all currently filtered log lines'
+      },
+      {
+        keys: ['Shift', 'Click'],
+        descriptionKey: 'shortcuts.extendSelection',
+        defaultDesc: 'Extend selection range (or click/drag line numbers)'
+      },
+      {
+        keys: ['Ctrl', 'Click'],
+        descriptionKey: 'shortcuts.toggleLineSelection',
+        defaultDesc: 'Toggle individual lines in line-number gutter'
+      }
+    ]
+  },
+  {
     categoryKey: 'shortcuts.categoryPanels',
     defaultCategory: 'View & Panel Toggles',
     shortcuts: [
@@ -88,7 +114,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
       {
         keys: ['Esc'],
         descriptionKey: 'shortcuts.unfocusOrClose',
-        defaultDesc: 'Unfocus input, close search / overlay, or clear highlight'
+        defaultDesc: 'Unfocus input, close search / overlay, or clear selection'
       },
       {
         keys: ['Ctrl', '/'],

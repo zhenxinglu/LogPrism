@@ -102,6 +102,8 @@ export function useLogFilterWorker({
   // Trigger filtering when inputs change
   useEffect(() => {
     if (!content) {
+      // Invalidate any in-flight worker job so stale results from a previous tab cannot overwrite empty state
+      currentJobIdRef.current += 1
       setFilteredLines([])
       setUnfilteredTimeLines([])
       setMatchCount(0)
@@ -113,6 +115,8 @@ export function useLogFilterWorker({
 
     currentJobIdRef.current += 1
     const jobId = currentJobIdRef.current
+    // Immediately align tracked format with the active tab so previous-tab format never leaks
+    setCurrentDetectedFormatId(detectedFormatId)
     setIsFiltering(true)
 
     const requestPayload: FilterWorkerRequest = {

@@ -4,11 +4,17 @@ directories:
   buildResources: build
 files:
   - '!**/.vscode/*'
+  - '!**/.idea/*'
+  - '!**/.agents/*'
   - '!src/*'
+  - '!dist/*'
+  - '!docs/*'
+  - '!scripts/*'
+  - '!test-logs/*'
   - '!electron.vite.config.{js,ts,mjs,cjs}'
-  - '!{.eslintcache,eslint.config.mjs,.prettierignore,.prettierrc.yaml,dev-app-update.yml,CHANGELOG.md,README.md}'
-  - '!{.env,.env.*,.npmrc,pnpm-lock.yaml}'
-  - '!{tsconfig.json,tsconfig.node.json,tsconfig.web.json}'
+  - '!{.eslintcache,eslint.config.mjs,.prettierignore,.prettierrc.yaml,dev-app-update.yml,CHANGELOG.md,README.md,dev.md,feature.md,RELEASE_NOTES.md}'
+  - '!{.env,.env.*,.npmrc,pnpm-lock.yaml,bun.lock}'
+  - '!{tsconfig.json,tsconfig.node.json,tsconfig.web.json,package.sh}'
 asarUnpack:
   - resources/**
 win:

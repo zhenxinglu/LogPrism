@@ -109,22 +109,42 @@ export const TIMESTAMP_FORMATS: TimestampFormat[] = [
 
 export const detectTimestampFormat = (content: string): TimestampFormat | null => {
   if (!content) return null
-  const lines = content.split(/\r?\n/).slice(0, 200)
 
   const counts = new Map<string, number>()
   for (const fmt of TIMESTAMP_FORMATS) {
     counts.set(fmt.id, 0)
   }
 
-  for (const line of lines) {
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    for (const fmt of TIMESTAMP_FORMATS) {
-      if (fmt.regex.test(trimmed)) {
-        counts.set(fmt.id, (counts.get(fmt.id) || 0) + 1)
-        break
+  // Scan at most the first 200 lines without splitting the entire file string
+  const len = content.length
+  let pos = 0
+  let lineCount = 0
+
+  while (pos < len && lineCount < 200) {
+    let end = content.indexOf('\n', pos)
+    if (end === -1) end = len
+    const lineEnd = end > pos && content.charCodeAt(end - 1) === 13 ? end - 1 : end
+
+    let start = pos
+    while (start < lineEnd && content.charCodeAt(start) <= 32) {
+      start++
+    }
+
+    if (start < lineEnd) {
+      // All timestamp regexes are start-anchored, so inspecting the leading prefix is sufficient
+      const sample = content.slice(start, Math.min(lineEnd, start + 128)).trimStart()
+      if (sample) {
+        for (const fmt of TIMESTAMP_FORMATS) {
+          if (fmt.regex.test(sample)) {
+            counts.set(fmt.id, (counts.get(fmt.id) || 0) + 1)
+            break
+          }
+        }
       }
     }
+
+    pos = end + 1
+    lineCount++
   }
 
   let bestFmt: TimestampFormat | null = null

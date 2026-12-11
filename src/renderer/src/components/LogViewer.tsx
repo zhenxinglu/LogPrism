@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { ConfigProvider, theme, message, Modal, Progress, Button, Spin } from 'antd'
 import enUS from 'antd/locale/en_US'
 import zhCN from 'antd/locale/zh_CN'
@@ -21,6 +21,9 @@ export interface PersistedFilterState {
   startTime?: string | null
   endTime?: string | null
 }
+
+const generateTabId = (): string =>
+  `tab-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
 
 const createInitialTabSession = (
   id: string,
@@ -50,7 +53,6 @@ const createInitialTabSession = (
     : defaultEnd,
   selectedLogLevels: filterDefaults?.selectedLogLevels ?? { ERROR: true, WARN: true, INFO: true, DEBUG: true, OTHER: true },
   selectedFormatId: 'auto',
-  detectedFormat: null,
   markedLines: {},
   bookmarkedLines: {},
   highlightWord: '',
@@ -89,6 +91,20 @@ export default function LogViewer(): React.JSX.Element {
   const [savedFilterState, setSavedFilterState] = useState<PersistedFilterState | undefined>(undefined)
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0]
+
+  // Active sessions for Pane A and Pane B
+  const sessionPaneA = tabs.find((t) => t.id === (activeTabIdPaneA || activeTabId)) || tabs[0]
+  const sessionPaneB =
+    tabs.find((t) => t.id === activeTabIdPaneB) ||
+    tabs.find((t) => t.id !== sessionPaneA.id) ||
+    sessionPaneA
+
+  const activeSession =
+    splitMode === 'none'
+      ? activeTab
+      : activePane === 'paneA'
+        ? sessionPaneA
+        : sessionPaneB
 
   // SSH Modal & Updater States
   const [remoteModalOpen, setRemoteModalOpen] = useState<boolean>(false)
@@ -295,6 +311,19 @@ export default function LogViewer(): React.JSX.Element {
     initialize()
   }, [])
 
+  const activeWindowTitle =
+    activeSession?.type === 'remote' && activeSession.remoteConfig
+      ? `LogPrism - ssh://${activeSession.remoteConfig.username}@${activeSession.remoteConfig.host}:${activeSession.remoteConfig.port || 22}${activeSession.remoteConfig.remotePath}`
+      : activeSession?.filePath
+        ? `LogPrism - ${activeSession.filePath}`
+        : 'LogPrism'
+
+  // Keep window title in sync with the currently selected tab
+  useEffect(() => {
+    document.title = activeWindowTitle
+    window.api.setWindowTitle(activeWindowTitle)
+  }, [activeWindowTitle])
+
   // Auto-save settings on change
   useEffect(() => {
     if (!isInitialized) return
@@ -382,21 +411,24 @@ export default function LogViewer(): React.JSX.Element {
     return () => unsubscribe()
   }, [])
 
-  // Listen to remote SSH data across all tabs with chunk buffering
-  const remoteBufferRef = useRef<string>('')
+  // Listen to remote SSH data across all tabs with per-tab chunk buffering
+  const remoteBufferRef = useRef<Record<string, string>>({})
 
   useEffect(() => {
     let flushTimer: NodeJS.Timeout | null = null
 
     const flushBuffer = () => {
-      if (!remoteBufferRef.current) return
-      const incomingChunk = remoteBufferRef.current
-      remoteBufferRef.current = ''
+      const pendingChunks = remoteBufferRef.current
+      if (Object.keys(pendingChunks).length === 0) return
+      remoteBufferRef.current = {}
       const now = dayjs()
 
-      setTabs((prevTabs) =>
-        prevTabs.map((t) => {
-          if (t.type === 'remote') {
+      setTabs((prevTabs) => {
+        let hasChanges = false
+        const nextTabs = prevTabs.map((t) => {
+          const incomingChunk = pendingChunks[t.id]
+          if (t.type === 'remote' && incomingChunk) {
+            hasChanges = true
             const rawCombined = (t.content || '') + incomingChunk
             const lineCount = rawCombined ? rawCombined.split(/\r?\n/).length : 0
             return {
@@ -409,11 +441,13 @@ export default function LogViewer(): React.JSX.Element {
           }
           return t
         })
-      )
+        return hasChanges ? nextTabs : prevTabs
+      })
     }
 
-    const unsubData = window.api.onRemoteLogData(({ data }) => {
-      remoteBufferRef.current += data
+    const unsubData = window.api.onRemoteLogData(({ tabId, data }) => {
+      if (!tabId || !data) return
+      remoteBufferRef.current[tabId] = (remoteBufferRef.current[tabId] || '') + data
       if (!flushTimer) {
         flushTimer = setTimeout(() => {
           flushTimer = null
@@ -422,19 +456,63 @@ export default function LogViewer(): React.JSX.Element {
       }
     })
 
+    const unsubStatus = window.api.onRemoteLogStatus(
+      ({ tabId, status, message: statusMsg, host, remotePath }) => {
+        if (!tabId) return
+
+        setTabs((prevTabs) => {
+          let hasChanges = false
+          const nextTabs = prevTabs.map((t) => {
+            if (t.id === tabId && t.type === 'remote') {
+              hasChanges = true
+              return {
+                ...t,
+                remoteStatus: status,
+                remoteStatusMessage: statusMsg
+              }
+            }
+            return t
+          })
+          return hasChanges ? nextTabs : prevTabs
+        })
+
+        if (status === 'error' && statusMsg) {
+          const targetLabel =
+            host && remotePath ? `${host}:${remotePath}` : host || remotePath || tabId
+          message.error(`SSH (${targetLabel}): ${statusMsg}`)
+        }
+      }
+    )
+
     return () => {
       unsubData()
+      unsubStatus()
       if (flushTimer) clearTimeout(flushTimer)
     }
   }, [])
 
   // Update a single tab session
-  const updateTabSession = (tabId: string, updated: Partial<LogTabSession>) => {
+  const updateTabSession = useCallback((tabId: string, updated: Partial<LogTabSession>) => {
     if (typeof updated.showTimeline === 'boolean') {
       setShowTimeline(updated.showTimeline)
     }
     setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, ...updated } : t)))
-  }
+  }, [])
+
+  const handleUpdateActiveSession = useCallback(
+    (updated: Partial<LogTabSession>) => updateTabSession(activeSession.id, updated),
+    [activeSession.id, updateTabSession]
+  )
+
+  const handleUpdatePaneASession = useCallback(
+    (updated: Partial<LogTabSession>) => updateTabSession(sessionPaneA.id, updated),
+    [sessionPaneA.id, updateTabSession]
+  )
+
+  const handleUpdatePaneBSession = useCallback(
+    (updated: Partial<LogTabSession>) => updateTabSession(sessionPaneB.id, updated),
+    [sessionPaneB.id, updateTabSession]
+  )
 
   // Open local file in new tab
   const handleOpenLocalFile = async () => {
@@ -487,8 +565,13 @@ export default function LogViewer(): React.JSX.Element {
         }
         if (res.recentFiles) setRecentFiles(res.recentFiles)
 
-        const currentTab = tabs.find((t) => t.id === activeTabId)
-        if (currentTab && !currentTab.filePath && !currentTab.content) {
+        const currentTab = activeSession
+        if (
+          currentTab &&
+          currentTab.type === 'local' &&
+          !currentTab.filePath &&
+          !currentTab.content
+        ) {
           updateTabSession(currentTab.id, {
             title: fileName,
             filePath: res.filePath,
@@ -517,23 +600,98 @@ export default function LogViewer(): React.JSX.Element {
     }
   }
 
-  // Connect SSH remote log in new tab
+  // Connect SSH remote log in an independent tab
   const handleConnectRemoteSsh = async (config: SshConfig) => {
-    const newTabId = `tab-${Date.now()}`
-    const title = `ssh://${config.host}:${config.port || 22}${config.remotePath}`
+    const fileName = config.remotePath.split('/').filter(Boolean).pop() || config.remotePath
+    const serverLabel = config.name?.trim() || config.host
+    const title = `${fileName} (${serverLabel})`
 
-    const newTab: LogTabSession = {
-      ...createInitialTabSession(newTabId, title, undefined, showTimeline, savedFilterState),
-      type: 'remote',
-      remoteConfig: config
+    const currentTab = activeSession
+
+    const targetTabId = generateTabId()
+
+    if (currentTab && currentTab.type === 'local' && !currentTab.filePath && !currentTab.content) {
+      const replacedId = currentTab.id
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === replacedId
+            ? {
+                ...t,
+                id: targetTabId,
+                title,
+                type: 'remote',
+                filePath: undefined,
+                remoteConfig: config,
+                remoteStatus: 'connecting',
+                remoteStatusMessage: undefined,
+                content: '',
+                totalLines: 0,
+                fileSize: 0,
+                updateTime: null,
+                lastUpdateTimestamp: null
+              }
+            : t
+        )
+      )
+      setActiveTabId(targetTabId)
+      if (activeTabIdPaneA === replacedId || !activeTabIdPaneA) setActiveTabIdPaneA(targetTabId)
+      if (activeTabIdPaneB === replacedId) setActiveTabIdPaneB(targetTabId)
+    } else {
+      const newTab: LogTabSession = {
+        ...createInitialTabSession(targetTabId, title, undefined, showTimeline, savedFilterState),
+        type: 'remote',
+        remoteConfig: config,
+        remoteStatus: 'connecting',
+        remoteStatusMessage: undefined
+      }
+
+      setTabs((prev) => [...prev, newTab])
+      setActiveTabId(targetTabId)
+      if (activePane === 'paneA' || !activeTabIdPaneA) setActiveTabIdPaneA(targetTabId)
+      else setActiveTabIdPaneB(targetTabId)
     }
 
-    setTabs((prev) => [...prev, newTab])
-    setActiveTabId(newTabId)
-    if (activePane === 'paneA') setActiveTabIdPaneA(newTabId)
-    else setActiveTabIdPaneB(newTabId)
+    delete remoteBufferRef.current[targetTabId]
+    await window.api.connectRemoteLog(targetTabId, config)
+  }
 
-    await window.api.connectRemoteLog(config)
+  const handleDisconnectRemoteTab = async (tabId: string) => {
+    delete remoteBufferRef.current[tabId]
+    await window.api.disconnectRemoteLog(tabId)
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === tabId && t.type === 'remote'
+          ? {
+              ...t,
+              remoteStatus: 'disconnected',
+              remoteStatusMessage: 'Disconnected by user'
+            }
+          : t
+      )
+    )
+  }
+
+  const handleReconnectRemoteTab = async (tabId: string) => {
+    const targetTab = tabs.find((t) => t.id === tabId)
+    if (!targetTab || targetTab.type !== 'remote' || !targetTab.remoteConfig) return
+
+    delete remoteBufferRef.current[tabId]
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === tabId
+          ? {
+              ...t,
+              content: '',
+              totalLines: 0,
+              updateTime: null,
+              lastUpdateTimestamp: null,
+              remoteStatus: 'connecting',
+              remoteStatusMessage: undefined
+            }
+          : t
+      )
+    )
+    await window.api.connectRemoteLog(tabId, targetTab.remoteConfig)
   }
 
   // Tab closing handlers
@@ -547,23 +705,29 @@ export default function LogViewer(): React.JSX.Element {
         window.api.unwatchLogFile(targetTab.filePath)
       }
     }
+    if (targetTab?.type === 'remote') {
+      delete remoteBufferRef.current[tabId]
+      window.api.disconnectRemoteLog(tabId)
+    }
 
     const newTabs = tabs.filter((t) => t.id !== tabId)
     if (newTabs.length === 0) {
-      const fallbackTab = createInitialTabSession('tab-1', t('tabs.untitled'), undefined, showTimeline)
+      const fallbackId = generateTabId()
+      const fallbackTab = createInitialTabSession(fallbackId, t('tabs.untitled'), undefined, showTimeline)
       setTabs([fallbackTab])
-      setActiveTabId('tab-1')
-      setActiveTabIdPaneA('tab-1')
+      setActiveTabId(fallbackId)
+      setActiveTabIdPaneA(fallbackId)
       setActiveTabIdPaneB(null)
       return
     }
 
     setTabs(newTabs)
+    const fallbackNextTabId = newTabs[newTabs.length - 1].id
     if (activeTabId === tabId) {
-      setActiveTabId(newTabs[newTabs.length - 1].id)
+      setActiveTabId(fallbackNextTabId)
     }
     if (activeTabIdPaneA === tabId) {
-      setActiveTabIdPaneA(newTabs[0].id)
+      setActiveTabIdPaneA(splitMode === 'none' ? fallbackNextTabId : newTabs[0].id)
     }
     if (activeTabIdPaneB === tabId) {
       setActiveTabIdPaneB(newTabs.length > 1 ? newTabs[1].id : newTabs[0].id)
@@ -571,9 +735,16 @@ export default function LogViewer(): React.JSX.Element {
   }
 
   const handleCloseOtherTabs = (tabId: string) => {
+    const keptTab = tabs.find((t) => t.id === tabId)
     tabs.forEach((t) => {
-      if (t.id !== tabId && t.filePath) {
-        window.api.unwatchLogFile(t.filePath)
+      if (t.id !== tabId) {
+        if (t.filePath && t.filePath !== keptTab?.filePath) {
+          window.api.unwatchLogFile(t.filePath)
+        }
+        if (t.type === 'remote') {
+          delete remoteBufferRef.current[t.id]
+          window.api.disconnectRemoteLog(t.id)
+        }
       }
     })
     const remaining = tabs.filter((t) => t.id === tabId)
@@ -584,24 +755,21 @@ export default function LogViewer(): React.JSX.Element {
   }
 
   const handleCloseAllTabs = () => {
+    const hasRemoteTabs = tabs.some((t) => t.type === 'remote')
     tabs.forEach((t) => {
       if (t.filePath) window.api.unwatchLogFile(t.filePath)
     })
-    const fallbackTab = createInitialTabSession('tab-1', t('tabs.untitled'), undefined, showTimeline)
+    remoteBufferRef.current = {}
+    if (hasRemoteTabs) {
+      window.api.disconnectRemoteLog()
+    }
+    const fallbackId = generateTabId()
+    const fallbackTab = createInitialTabSession(fallbackId, t('tabs.untitled'), undefined, showTimeline)
     setTabs([fallbackTab])
-    setActiveTabId('tab-1')
-    setActiveTabIdPaneA('tab-1')
+    setActiveTabId(fallbackId)
+    setActiveTabIdPaneA(fallbackId)
     setActiveTabIdPaneB(null)
   }
-
-  // Active sessions for Pane A and Pane B
-  const sessionPaneA = tabs.find((t) => t.id === (activeTabIdPaneA || activeTabId)) || tabs[0]
-  const sessionPaneB =
-    tabs.find((t) => t.id === activeTabIdPaneB) ||
-    tabs.find((t) => t.id !== sessionPaneA.id) ||
-    sessionPaneA
-
-  const activeSession = activePane === 'paneA' ? sessionPaneA : sessionPaneB
 
   return (
     <ConfigProvider
@@ -640,9 +808,13 @@ export default function LogViewer(): React.JSX.Element {
           onCloseAllTabs={handleCloseAllTabs}
           onOpenLocalFile={handleOpenLocalFile}
           onOpenRemoteSsh={() => setRemoteModalOpen(true)}
+          onDisconnectRemote={handleDisconnectRemoteTab}
+          onReconnectRemote={handleReconnectRemoteTab}
           onChangeSplitMode={(mode) => {
             setSplitMode(mode)
-            if (mode !== 'none' && !activeTabIdPaneB && tabs.length > 1) {
+            if (mode === 'none') {
+              setActiveTabId(activeSession.id)
+            } else if (!activeTabIdPaneB && tabs.length > 1) {
               setActiveTabIdPaneB(tabs[1].id)
             }
           }}
@@ -685,12 +857,15 @@ export default function LogViewer(): React.JSX.Element {
             <div style={{ width: '100%', height: '100%' }}>
               <LogSingleViewer
                 session={activeSession}
+                isActivePane={true}
                 isDarkMode={isDarkMode}
                 currentLang={currentLang}
                 onChangeLang={handleLanguageChange}
-                onUpdateSession={(updated) => updateTabSession(activeSession.id, updated)}
+                onUpdateSession={handleUpdateActiveSession}
                 onOpenLogFile={handleOpenLocalFile}
                 onOpenRemoteSsh={() => setRemoteModalOpen(true)}
+                onDisconnectRemote={() => handleDisconnectRemoteTab(activeSession.id)}
+                onReconnectRemote={() => handleReconnectRemoteTab(activeSession.id)}
                 onSelectRecentFile={handleSelectRecentFile}
                 recentFiles={recentFiles}
                 onClearRecentFiles={async () => {
@@ -714,7 +889,14 @@ export default function LogViewer(): React.JSX.Element {
             >
               {/* Pane A */}
               <div
-                onClick={() => setActivePane('paneA')}
+                onMouseDownCapture={() => {
+                  setActivePane('paneA')
+                  setActiveTabId(sessionPaneA.id)
+                }}
+                onClick={() => {
+                  setActivePane('paneA')
+                  setActiveTabId(sessionPaneA.id)
+                }}
                 style={{
                   flex: 1,
                   height: '100%',
@@ -725,15 +907,22 @@ export default function LogViewer(): React.JSX.Element {
               >
                 <LogSingleViewer
                   session={sessionPaneA}
+                  isActivePane={activePane === 'paneA'}
                   isDarkMode={isDarkMode}
                   currentLang={currentLang}
                   onChangeLang={handleLanguageChange}
                   paneLabel="Pane A"
                   allTabs={tabs}
-                  onSelectTabForPane={(tabId) => setActiveTabIdPaneA(tabId)}
-                  onUpdateSession={(updated) => updateTabSession(sessionPaneA.id, updated)}
+                  onSelectTabForPane={(tabId) => {
+                    setActivePane('paneA')
+                    setActiveTabId(tabId)
+                    setActiveTabIdPaneA(tabId)
+                  }}
+                  onUpdateSession={handleUpdatePaneASession}
                   onOpenLogFile={handleOpenLocalFile}
                   onOpenRemoteSsh={() => setRemoteModalOpen(true)}
+                  onDisconnectRemote={() => handleDisconnectRemoteTab(sessionPaneA.id)}
+                  onReconnectRemote={() => handleReconnectRemoteTab(sessionPaneA.id)}
                   onSelectRecentFile={handleSelectRecentFile}
                   recentFiles={recentFiles}
                   onClearRecentFiles={async () => {
@@ -752,7 +941,14 @@ export default function LogViewer(): React.JSX.Element {
 
               {/* Pane B */}
               <div
-                onClick={() => setActivePane('paneB')}
+                onMouseDownCapture={() => {
+                  setActivePane('paneB')
+                  setActiveTabId(sessionPaneB.id)
+                }}
+                onClick={() => {
+                  setActivePane('paneB')
+                  setActiveTabId(sessionPaneB.id)
+                }}
                 style={{
                   flex: 1,
                   height: '100%',
@@ -763,15 +959,22 @@ export default function LogViewer(): React.JSX.Element {
               >
                 <LogSingleViewer
                   session={sessionPaneB}
+                  isActivePane={activePane === 'paneB'}
                   isDarkMode={isDarkMode}
                   currentLang={currentLang}
                   onChangeLang={handleLanguageChange}
                   paneLabel="Pane B"
                   allTabs={tabs}
-                  onSelectTabForPane={(tabId) => setActiveTabIdPaneB(tabId)}
-                  onUpdateSession={(updated) => updateTabSession(sessionPaneB.id, updated)}
+                  onSelectTabForPane={(tabId) => {
+                    setActivePane('paneB')
+                    setActiveTabId(tabId)
+                    setActiveTabIdPaneB(tabId)
+                  }}
+                  onUpdateSession={handleUpdatePaneBSession}
                   onOpenLogFile={handleOpenLocalFile}
                   onOpenRemoteSsh={() => setRemoteModalOpen(true)}
+                  onDisconnectRemote={() => handleDisconnectRemoteTab(sessionPaneB.id)}
+                  onReconnectRemote={() => handleReconnectRemoteTab(sessionPaneB.id)}
                   onSelectRecentFile={handleSelectRecentFile}
                   recentFiles={recentFiles}
                   onClearRecentFiles={async () => {

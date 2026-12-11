@@ -138,11 +138,20 @@ function createWindow(): void {
   mainWindow.on('closed', () => {
     mainWindow = null
     stopAllFileWatchers()
+    sshManager.disconnectAll()
   })
 
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
     console.warn('Renderer process gone:', details)
     stopAllFileWatchers()
+    sshManager.disconnectAll()
+  })
+
+  mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace) {
+      stopAllFileWatchers()
+      sshManager.disconnectAll()
+    }
   })
 
   mainWindow.webContents.setWindowOpenHandler((details) => {
@@ -210,6 +219,15 @@ app.whenReady().then(() => {
   // IPC test
   ipcMain.on('ping', () => console.log('pong'))
 
+  // Update window title to match the active tab
+  ipcMain.handle('set-window-title', (event, title: string) => {
+    const window = BrowserWindow.fromWebContents(event.sender)
+    if (window && !window.isDestroyed()) {
+      window.setTitle(title)
+    }
+    return true
+  })
+
   // Read slice of lines on demand from indexed file
   ipcMain.handle(
     'read-log-lines',
@@ -245,10 +263,6 @@ app.whenReady().then(() => {
       const filePath = filePaths[0]
       const indexInfo = await logIndexer.indexFile(filePath)
       const content = logIndexer.readFullContent(filePath)
-      const window = BrowserWindow.fromWebContents(event.sender)
-      if (window) {
-        window.setTitle(`LogPrism - ${filePath}`)
-      }
       const recentFiles = updateRecentFiles(filePath)
       startWatchingFile(filePath, event.sender)
       return {
@@ -272,10 +286,6 @@ app.whenReady().then(() => {
       if (lastFilePath && existsSync(lastFilePath)) {
         const indexInfo = await logIndexer.indexFile(lastFilePath)
         const content = logIndexer.readFullContent(lastFilePath)
-        const window = BrowserWindow.fromWebContents(event.sender)
-        if (window) {
-          window.setTitle(`LogPrism - ${lastFilePath}`)
-        }
         startWatchingFile(lastFilePath, event.sender)
         return {
           filePath: lastFilePath,
@@ -300,10 +310,6 @@ app.whenReady().then(() => {
       }
       const indexInfo = await logIndexer.indexFile(filePath)
       const content = logIndexer.readFullContent(filePath)
-      const window = BrowserWindow.fromWebContents(event.sender)
-      if (window) {
-        window.setTitle(`LogPrism - ${filePath}`)
-      }
       const recentFiles = updateRecentFiles(filePath)
       startWatchingFile(filePath, event.sender)
       return {
@@ -351,19 +357,17 @@ app.whenReady().then(() => {
     return await sshManager.listRemoteDirectory(config, dirPath)
   })
 
-  ipcMain.handle('ssh:connect', async (event, config: SshConfig) => {
-    sshManager.connectAndTail(config, event.sender)
-    const window = BrowserWindow.fromWebContents(event.sender)
-    if (window) {
-      window.setTitle(
-        `LogPrism - ssh://${config.username}@${config.host}:${config.port || 22}${config.remotePath}`
-      )
-    }
+  ipcMain.handle('ssh:connect', async (event, tabId: string, config: SshConfig) => {
+    sshManager.connectAndTail(tabId, config, event.sender)
     return true
   })
 
-  ipcMain.handle('ssh:disconnect', async () => {
-    sshManager.disconnect()
+  ipcMain.handle('ssh:disconnect', async (_event, tabId?: string) => {
+    if (tabId) {
+      sshManager.disconnect(tabId)
+    } else {
+      sshManager.disconnectAll()
+    }
     return true
   })
 
@@ -524,6 +528,11 @@ app.whenReady().then(() => {
     // dock icon is clicked and there are no other windows open.
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
+})
+
+app.on('before-quit', () => {
+  stopAllFileWatchers()
+  sshManager.disconnectAll()
 })
 
 // Quit when all windows are closed, except on macOS. There, it's common

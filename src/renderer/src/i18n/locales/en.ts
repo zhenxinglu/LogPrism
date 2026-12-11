@@ -8,7 +8,9 @@ export const en = {
     remoteSshConnected: 'Connected: {{server}}',
     remoteSshConnecting: 'Connecting to SSH...',
     remoteSshDisconnected: 'Disconnected',
+    remoteSshError: 'Connection Error',
     disconnectSsh: 'Disconnect SSH',
+    reconnectSsh: 'Reconnect SSH',
     bookmarksDrawer: 'Bookmarks & Pins',
     toggleTimeline: 'Density Timeline',
     toggleFilterPanel: 'Filter Panel',
@@ -37,6 +39,11 @@ export const en = {
     deleteHistoryItem: 'Remove from history'
   },
   contextMenu: {
+    copySelection: 'Copy Selection',
+    copySelectedOneLine: 'Copy Selected Line',
+    copySelectedLines: 'Copy Selected Lines ({{count}})',
+    copySelectedWithLineNumbers: 'Copy Selected with Line Numbers',
+    copyLine: 'Copy Line',
     setStartTime: 'Set as Start Time',
     setEndTime: 'Set as End Time',
     pinLine: 'Pin Line / Add Bookmark',
@@ -59,6 +66,17 @@ export const en = {
     collapseContext: 'Collapse Context Lines',
     inspectInModal: 'Inspect Context in Modal...',
     formatPayload: 'Format {{type}} Payload'
+  },
+  selection: {
+    oneLineSelected: '1 line selected',
+    linesSelected: '{{count}} lines selected',
+    copy: 'Copy',
+    copyTooltip: 'Copy selected lines (Ctrl+C)',
+    copyWithLineNumbersShort: 'Copy with #',
+    copyWithLineNumbersTooltip: 'Copy selected lines with line numbers',
+    clearSelection: 'Clear selection (Esc)',
+    copiedLines: 'Copied {{count}} lines to clipboard',
+    copyFailed: 'Failed to copy to clipboard'
   },
   payload: {
     treeView: 'Tree View',
@@ -117,7 +135,9 @@ export const en = {
     checkForUpdates: 'Check for Updates',
     checkingUpdates: 'Checking for updates...',
     sshConnectedTag: 'SSH: {{name}}',
-    sshDisconnectedTag: 'SSH Disconnected'
+    sshConnectingTag: 'SSH Connecting...',
+    sshDisconnectedTag: 'SSH Disconnected',
+    sshErrorTag: 'SSH Error'
   },
   bookmarks: {
     title: 'Bookmarks & Pins',
@@ -247,7 +267,9 @@ export const en = {
     closeAll: 'Close All Tabs',
     untitled: 'Untitled Log',
     openLocalFile: 'Open Local File...',
-    connectRemoteSsh: 'Connect Remote SSH...'
+    connectRemoteSsh: 'Connect Remote SSH...',
+    disconnectSsh: 'Disconnect SSH',
+    reconnectSsh: 'Reconnect SSH'
   },
   splitView: {
     title: 'Split View',
@@ -265,6 +287,7 @@ export const en = {
   shortcuts: {
     title: 'Keyboard Shortcuts',
     categoryFiltering: 'Filter & Search Controls',
+    categorySelection: 'Selection & Copy',
     categoryPanels: 'View & Panel Toggles',
     categoryGeneral: 'General Shortcuts',
     includeKeywords: 'Focus & select Include Keywords input',
@@ -273,10 +296,14 @@ export const en = {
     nextMatch: 'Jump to next search match',
     prevMatch: 'Jump to previous search match',
     inspectPayload: 'Format & inspect JSON / XML payload',
+    copySelection: 'Copy all selected log lines or highlighted word',
+    selectAllLines: 'Select all currently filtered log lines',
+    extendSelection: 'Extend selection range (or click/drag line numbers)',
+    toggleLineSelection: 'Toggle individual lines in line-number gutter',
     toggleFilterPanel: 'Expand or collapse Filter Panel',
     toggleBookmarks: 'Toggle Bookmarks & Pins drawer',
     toggleTimeline: 'Toggle Density Timeline bar',
-    unfocusOrClose: 'Unfocus input, close search / overlay, or clear highlight',
+    unfocusOrClose: 'Unfocus input, close search / overlay, or clear selection',
     showHelp: 'Show Keyboard Shortcuts reference guide'
   }
 }

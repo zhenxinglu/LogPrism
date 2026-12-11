@@ -8,7 +8,9 @@ export const zh = {
     remoteSshConnected: '已连接: {{server}}',
     remoteSshConnecting: '正在连接 SSH...',
     remoteSshDisconnected: '已断开连接',
+    remoteSshError: 'Connection Error',
     disconnectSsh: '断开 SSH 连接',
+    reconnectSsh: 'Reconnect SSH',
     bookmarksDrawer: '日志书签与标记',
     toggleTimeline: '密度时间轴图表',
     toggleFilterPanel: '过滤器面板',
@@ -37,6 +39,11 @@ export const zh = {
     deleteHistoryItem: 'Remove from history'
   },
   contextMenu: {
+    copySelection: 'Copy Selection',
+    copySelectedOneLine: 'Copy Selected Line',
+    copySelectedLines: 'Copy Selected Lines ({{count}})',
+    copySelectedWithLineNumbers: 'Copy Selected with Line Numbers',
+    copyLine: 'Copy Line',
     setStartTime: '设为开始时间',
     setEndTime: '设为结束时间',
     pinLine: '添加书签 / 标记此行',
@@ -59,6 +66,17 @@ export const zh = {
     collapseContext: '收起上下文内容',
     inspectInModal: '弹窗查看上下文...',
     formatPayload: '格式化并查看 {{type}} 报文'
+  },
+  selection: {
+    oneLineSelected: '1 line selected',
+    linesSelected: '{{count}} lines selected',
+    copy: 'Copy',
+    copyTooltip: 'Copy selected lines (Ctrl+C)',
+    copyWithLineNumbersShort: 'Copy with #',
+    copyWithLineNumbersTooltip: 'Copy selected lines with line numbers',
+    clearSelection: 'Clear selection (Esc)',
+    copiedLines: 'Copied {{count}} lines to clipboard',
+    copyFailed: 'Failed to copy to clipboard'
   },
   payload: {
     treeView: '树状视图',
@@ -117,7 +135,9 @@ export const zh = {
     checkForUpdates: '检查更新',
     checkingUpdates: '正在检查更新...',
     sshConnectedTag: 'SSH: {{name}}',
-    sshDisconnectedTag: 'SSH 已断开'
+    sshConnectingTag: 'SSH Connecting...',
+    sshDisconnectedTag: 'SSH 已断开',
+    sshErrorTag: 'SSH Error'
   },
   bookmarks: {
     title: '日志书签与定位标记',
@@ -246,7 +266,9 @@ export const zh = {
     closeAll: '关闭所有标签页',
     untitled: '未命名日志',
     openLocalFile: '打开本地文件...',
-    connectRemoteSsh: '连接远程 SSH...'
+    connectRemoteSsh: '连接远程 SSH...',
+    disconnectSsh: 'Disconnect SSH',
+    reconnectSsh: 'Reconnect SSH'
   },
   splitView: {
     title: '分屏对比',
@@ -264,6 +286,7 @@ export const zh = {
   shortcuts: {
     title: 'Keyboard Shortcuts',
     categoryFiltering: 'Filter & Search Controls',
+    categorySelection: 'Selection & Copy',
     categoryPanels: 'View & Panel Toggles',
     categoryGeneral: 'General Shortcuts',
     includeKeywords: 'Focus & select Include Keywords input',
@@ -272,10 +295,14 @@ export const zh = {
     nextMatch: 'Jump to next search match',
     prevMatch: 'Jump to previous search match',
     inspectPayload: '格式化并查看 JSON / XML 报文',
+    copySelection: 'Copy all selected log lines or highlighted word',
+    selectAllLines: 'Select all currently filtered log lines',
+    extendSelection: 'Extend selection range (or click/drag line numbers)',
+    toggleLineSelection: 'Toggle individual lines in line-number gutter',
     toggleFilterPanel: 'Expand or collapse Filter Panel',
     toggleBookmarks: 'Toggle Bookmarks & Pins drawer',
     toggleTimeline: 'Toggle Density Timeline bar',
-    unfocusOrClose: 'Unfocus input, close search / overlay, or clear highlight',
+    unfocusOrClose: 'Unfocus input, close search / overlay, or clear selection',
     showHelp: 'Show Keyboard Shortcuts reference guide'
   }
 }

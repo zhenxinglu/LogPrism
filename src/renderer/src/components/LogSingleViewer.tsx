@@ -46,14 +46,19 @@ import {
   CopyOutlined,
   ClearOutlined,
   KeyOutlined,
-  AppstoreOutlined
+  AppstoreOutlined,
+  DisconnectOutlined,
+  ReloadOutlined,
+  LoadingOutlined
 } from '@ant-design/icons'
 import dayjs, { Dayjs } from 'dayjs'
 import { useTranslation } from 'react-i18next'
 
-import { VirtualLogList, BookmarkData } from './VirtualLogList'
+import { VirtualLogList, BookmarkData, VirtualLogListHandle } from './VirtualLogList'
+import { SelectionSummary, copyTextToClipboard } from '../utils/logSelection'
 import { LogTimeline, LogLevel } from './LogTimeline'
 import { SshConfig } from './RemoteLogModal'
+import { RemoteConnectionStatus } from './TabBar'
 import { parseStackReference } from '../utils/stackTraceParser'
 import { KeywordHistoryInput } from './KeywordHistoryInput'
 import { KeyboardShortcutsModal } from './KeyboardShortcutsModal'
@@ -124,6 +129,8 @@ export interface LogTabSession {
   type: 'local' | 'remote'
   filePath?: string
   remoteConfig?: SshConfig
+  remoteStatus?: RemoteConnectionStatus
+  remoteStatusMessage?: string
   content: string
   totalLines: number
   fileSize: number
@@ -137,7 +144,6 @@ export interface LogTabSession {
   endTime: Dayjs | null
   selectedLogLevels: Record<LogLevel, boolean>
   selectedFormatId: string
-  detectedFormat: TimestampFormat | null
   markedLines: Record<number, string>
   bookmarkedLines: Record<number, BookmarkData>
   highlightWord: string
@@ -154,11 +160,14 @@ interface LogSingleViewerProps {
   currentLang: 'en' | 'zh'
   onChangeLang: (lang: 'en' | 'zh') => void
   paneLabel?: string
+  isActivePane?: boolean
   allTabs?: Array<{ id: string; title: string }>
   onSelectTabForPane?: (tabId: string) => void
   onUpdateSession: (updated: Partial<LogTabSession>) => void
   onOpenLogFile: () => void
   onOpenRemoteSsh: () => void
+  onDisconnectRemote?: () => void
+  onReconnectRemote?: () => void
   onSelectRecentFile: (filePath: string) => void
   recentFiles: string[]
   onClearRecentFiles: () => void
@@ -175,11 +184,14 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
   currentLang,
   onChangeLang,
   paneLabel,
+  isActivePane = true,
   allTabs = [],
   onSelectTabForPane,
   onUpdateSession,
   onOpenLogFile,
   onOpenRemoteSsh,
+  onDisconnectRemote,
+  onReconnectRemote,
   onSelectRecentFile,
   recentFiles,
   onClearRecentFiles,
@@ -194,6 +206,14 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
   const [isCollapsed, setIsCollapsed] = useState(false)
   const [timeAgoText, setTimeAgoText] = useState('')
   const logContainerRef = useRef<HTMLDivElement>(null)
+  const virtualListRef = useRef<VirtualLogListHandle | null>(null)
+  const [selectionSummary, setSelectionSummary] = useState<SelectionSummary>({
+    hasSelection: false,
+    lineCount: 0,
+    isWholeLineMode: false,
+    isMultiLine: false
+  })
+  const isActivePaneRef = useRef(isActivePane)
 
   // Context View state
   const [expandedContexts, setExpandedContexts] = useState<Record<number, number>>({})
@@ -206,15 +226,12 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
     () => (session.endTime ? session.endTime.format('HH:mm:ss.SSS') : null),
     [session.endTime]
   )
-  const detectedFormatId = session.detectedFormat ? session.detectedFormat.id : null
+  // Synchronously derive detected timestamp format from the active session's content
+  // to avoid stale worker state and effect feedback loops when switching tabs
+  const detectedFormat = useMemo(() => detectTimestampFormat(session.content), [session.content])
+  const detectedFormatId = detectedFormat ? detectedFormat.id : null
 
-  const {
-    filteredLines,
-    unfilteredTimeLines,
-    matchCount,
-    levelCounts,
-    detectedFormatId: workerDetectedFormatId
-  } = useLogFilterWorker({
+  const { filteredLines, unfilteredTimeLines, matchCount, levelCounts } = useLogFilterWorker({
     content: session.content,
     includeKeywords: session.includeKeywords,
     excludeKeywords: session.excludeKeywords,
@@ -227,15 +244,6 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
     detectedFormatId,
     expandedContexts
   })
-
-  useEffect(() => {
-    if (workerDetectedFormatId && session.selectedFormatId === 'auto') {
-      const found = TIMESTAMP_FORMATS.find((f) => f.id === workerDetectedFormatId) || null
-      if (found && session.detectedFormat?.id !== found.id) {
-        onUpdateSession({ detectedFormat: found })
-      }
-    }
-  }, [workerDetectedFormatId, session.selectedFormatId, session.detectedFormat, onUpdateSession])
 
   // Bookmarks drawer & rename modal
   const [bookmarksDrawerOpen, setBookmarksDrawerOpen] = useState(false)
@@ -255,12 +263,10 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
     payload: DetectedPayload | null
     lineNumber?: number
   }>({ open: false, payload: null })
-  const [lastHoveredLine, setLastHoveredLine] = useState<{
-    originalIndex: number
-    text: string
-  } | null>(null)
   const lastHoveredLineRef = useRef<{ originalIndex: number; text: string } | null>(null)
-  lastHoveredLineRef.current = lastHoveredLine
+  const handleHoverLine = useCallback((originalIndex: number, text: string) => {
+    lastHoveredLineRef.current = { originalIndex, text }
+  }, [])
 
   const handleToggleExpandPayload = useCallback((originalIndex: number) => {
     setExpandedPayloadLines((prev) => ({
@@ -312,6 +318,48 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
 
   const isShortcutsModalOpenRef = useRef(isShortcutsModalOpen)
   isShortcutsModalOpenRef.current = isShortcutsModalOpen
+
+  const payloadDrawerOpenRef = useRef(payloadDrawerState.open)
+  const hasOpenOverlayRef = useRef(false)
+  const lastCopyToastTimeRef = useRef(0)
+
+  const showCopySuccessToast = useCallback(
+    (lineCount: number) => {
+      const now = Date.now()
+      if (now - lastCopyToastTimeRef.current < 250) return
+      lastCopyToastTimeRef.current = now
+      if (lineCount > 1) {
+        message.success(
+          t('selection.copiedLines', {
+            count: lineCount,
+            defaultValue: 'Copied {{count}} lines to clipboard'
+          })
+        )
+      } else {
+        message.success(t('common.copied', { defaultValue: 'Copied to clipboard' }))
+      }
+    },
+    [t]
+  )
+
+  const showCopySuccessToastRef = useRef(showCopySuccessToast)
+
+  const copyLogSelection = useCallback(
+    async (withLineNumbers = false): Promise<boolean> => {
+      const result = virtualListRef.current?.getSelectedText({ withLineNumbers })
+      if (!result || !result.hasSelection) return false
+      const ok = await copyTextToClipboard(result.text)
+      if (ok) {
+        showCopySuccessToast(result.lineCount)
+      } else {
+        message.error(t('selection.copyFailed', { defaultValue: 'Failed to copy to clipboard' }))
+      }
+      return ok
+    },
+    [showCopySuccessToast, t]
+  )
+
+  const copyLogSelectionRef = useRef(copyLogSelection)
 
   const searchMatchesCount = useMemo(() => {
     if (!searchKeyword || !filteredLines || filteredLines.length === 0) return 0
@@ -404,33 +452,79 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
   }
 
   useEffect(() => {
+    const isEditableTarget = (target: HTMLElement | null): boolean => {
+      return Boolean(
+        target &&
+          (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      )
+    }
+
+    // Returns true when there is a non-collapsed DOM selection outside the log lines
+    // (for example, inside a modal, drawer, another split pane, or expanded inline payload box)
+    const hasExternalDomSelection = (): boolean => {
+      const selection = window.getSelection()
+      if (!selection || selection.isCollapsed || selection.rangeCount === 0) return false
+      const container = logContainerRef.current
+      if (!container) return true
+      const anchorNode = selection.anchorNode
+      if (!anchorNode || !container.contains(anchorNode)) return true
+      const anchorEl =
+        anchorNode.nodeType === Node.ELEMENT_NODE
+          ? (anchorNode as Element)
+          : anchorNode.parentElement
+      return Boolean(anchorEl?.closest('.inline-payload-box'))
+    }
+
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (!isActivePaneRef.current) return
+
       const visible = searchVisibleRef.current
       const count = searchMatchesCountRef.current
       const isModalOpen = isShortcutsModalOpenRef.current
       const isCtrlOrCmd = e.ctrlKey || e.metaKey
       const keyLower = e.key.toLowerCase()
+      const target = e.target as HTMLElement | null
 
-      // 0. Ctrl+C: Copy active selection or fallback to highlighted word
+      // 0a. Ctrl+C: Lossless copy of logical virtual selection (all selected lines even if scrolled off-screen)
       if (isCtrlOrCmd && keyLower === 'c' && !e.shiftKey && !e.altKey) {
-        const target = e.target as HTMLElement
-        if (
-          target &&
-          (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
-        ) {
+        if (isEditableTarget(target)) {
+          return
+        }
+        if (hasExternalDomSelection()) {
+          return
+        }
+        if (virtualListRef.current?.hasSelection()) {
+          e.preventDefault()
+          void copyLogSelectionRef.current(false)
           return
         }
         const selection = window.getSelection()
         const selectedText = selection ? selection.toString() : ''
         if (selectedText) {
-          return // Native copy will handle it
+          return // Native copy handles any other DOM selection
         }
         if (sessionRef.current?.highlightWord) {
           e.preventDefault()
-          navigator.clipboard.writeText(sessionRef.current.highlightWord)
-          message.success(t('common.copied', { defaultValue: 'Copied to clipboard' }))
+          void copyTextToClipboard(sessionRef.current.highlightWord).then((ok) => {
+            if (ok) {
+              showCopySuccessToastRef.current(1)
+            }
+          })
           return
         }
+      }
+
+      // 0b. Ctrl+A: Select all currently filtered log lines inside the active log viewer
+      if (isCtrlOrCmd && keyLower === 'a' && !e.shiftKey && !e.altKey) {
+        if (isEditableTarget(target) || hasOpenOverlayRef.current) {
+          return
+        }
+        if (target?.closest('.inline-payload-box')) {
+          return
+        }
+        e.preventDefault()
+        virtualListRef.current?.selectAll()
+        return
       }
 
       // 1. Ctrl+I: Focus Include Keywords input
@@ -552,15 +646,14 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
         return
       }
 
-      // 10. Escape: Unfocus input, close search/modal/drawer, or clear text highlight
+      // 10. Escape: Unfocus input, close search/modal/drawer, or clear text/line selection & highlight
       if (e.key === 'Escape') {
-        const target = e.target as HTMLElement
         if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
           target.blur()
           e.preventDefault()
           return
         }
-        if (payloadDrawerState.open) {
+        if (payloadDrawerOpenRef.current) {
           e.preventDefault()
           setPayloadDrawerState((prev) => ({ ...prev, open: false }))
           return
@@ -575,9 +668,14 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
           setIsShortcutsModalOpen(false)
           return
         }
-        if (sessionRef.current?.highlightWord) {
+        const hadLogSelection = Boolean(virtualListRef.current?.hasSelection())
+        const hadHighlightWord = Boolean(sessionRef.current?.highlightWord)
+        if (hadLogSelection || hadHighlightWord) {
           e.preventDefault()
-          if (onUpdateSessionRef.current) {
+          if (hadLogSelection) {
+            virtualListRef.current?.clearSelection()
+          }
+          if (hadHighlightWord && onUpdateSessionRef.current) {
             onUpdateSessionRef.current({ highlightWord: '' })
           }
           try {
@@ -597,11 +695,19 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
     }
 
     const handleCopy = (e: ClipboardEvent) => {
-      const target = e.target as HTMLElement
-      if (
-        target &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
-      ) {
+      if (!isActivePaneRef.current) return
+      const target = e.target as HTMLElement | null
+      if (isEditableTarget(target)) {
+        return
+      }
+      if (hasExternalDomSelection()) {
+        return
+      }
+      const result = virtualListRef.current?.getSelectedText({ withLineNumbers: false })
+      if (result && result.hasSelection) {
+        e.clipboardData?.setData('text/plain', result.text)
+        e.preventDefault()
+        showCopySuccessToastRef.current(result.lineCount)
         return
       }
       const selection = window.getSelection()
@@ -609,7 +715,7 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
       if (!selectedText && sessionRef.current?.highlightWord) {
         e.clipboardData?.setData('text/plain', sessionRef.current.highlightWord)
         e.preventDefault()
-        message.success(t('common.copied', { defaultValue: 'Copied to clipboard' }))
+        showCopySuccessToastRef.current(1)
       }
     }
 
@@ -689,6 +795,31 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
     timestamp: string | null
   } | null>(null)
   const [contextModalRange, setContextModalRange] = useState<number>(10)
+
+  useLayoutEffect(() => {
+    isActivePaneRef.current = isActivePane
+    payloadDrawerOpenRef.current = payloadDrawerState.open
+    showCopySuccessToastRef.current = showCopySuccessToast
+    copyLogSelectionRef.current = copyLogSelection
+    hasOpenOverlayRef.current = Boolean(
+      contextModalLine ||
+        payloadDrawerState.open ||
+        bookmarksDrawerOpen ||
+        renameModalVisible ||
+        isSourceRootModalOpen ||
+        isShortcutsModalOpen
+    )
+  }, [
+    isActivePane,
+    showCopySuccessToast,
+    copyLogSelection,
+    contextModalLine,
+    payloadDrawerState.open,
+    bookmarksDrawerOpen,
+    renameModalVisible,
+    isSourceRootModalOpen,
+    isShortcutsModalOpen
+  ])
 
   const handleExpandContextInline = useCallback((targetIndex: number, count: number) => {
     setExpandedContexts((prev) => ({ ...prev, [targetIndex]: count }))
@@ -825,19 +956,9 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
 
   // Active timestamp format calculation
   const activeFormat = useMemo((): TimestampFormat | null => {
-    if (session.selectedFormatId === 'auto') return session.detectedFormat
+    if (session.selectedFormatId === 'auto') return detectedFormat
     return TIMESTAMP_FORMATS.find((f) => f.id === session.selectedFormatId) || null
-  }, [session.selectedFormatId, session.detectedFormat])
-
-  // Auto detect timestamp format when content changes
-  useEffect(() => {
-    if (!session.content) {
-      onUpdateSession({ detectedFormat: null })
-      return
-    }
-    const detected = detectTimestampFormat(session.content)
-    onUpdateSession({ detectedFormat: detected })
-  }, [session.content])
+  }, [session.selectedFormatId, detectedFormat])
 
   // Time ago calculator for status bar
   useEffect(() => {
@@ -890,12 +1011,16 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
     }
   }, [session.id, session.tailMode])
 
-  // Auto-scroll to bottom when tailMode is enabled, lines update, and viewport is attached to bottom
+  // Auto-scroll to bottom when tailMode is enabled, lines update, viewport is attached, and user is not selecting
   useLayoutEffect(() => {
     if (!session.tailMode || !logContainerRef.current || filteredLines.length === 0) {
       return
     }
-    if (!isAtBottomRef.current) {
+    if (
+      !isAtBottomRef.current ||
+      virtualListRef.current?.hasSelection() ||
+      virtualListRef.current?.isDraggingSelection()
+    ) {
       return
     }
     const container = logContainerRef.current
@@ -1166,6 +1291,34 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
           padding: 0 2px;
           box-shadow: ${isDark ? '0 0 0 1px rgba(234, 179, 8, 0.5)' : '0 0 0 1px #fde047'};
         }
+        .virtual-log-container .log-line:hover {
+          background-color: ${isDark ? 'rgba(255, 255, 255, 0.035)' : 'rgba(15, 23, 42, 0.03)'};
+        }
+        .virtual-log-container .log-line-num {
+          transition: color 0.12s ease, opacity 0.12s ease, background-color 0.12s ease;
+          border-radius: 3px;
+        }
+        .virtual-log-container .log-line-num:hover {
+          opacity: 1 !important;
+          color: ${isDark ? '#60a5fa' : '#2563eb'} !important;
+          background-color: ${isDark ? 'rgba(59, 130, 246, 0.18)' : 'rgba(37, 99, 235, 0.1)'};
+        }
+        .virtual-log-container .log-line.is-line-selected {
+          background-color: ${isDark ? 'rgba(59, 130, 246, 0.24)' : 'rgba(59, 130, 246, 0.14)'} !important;
+          box-shadow: inset 3px 0 0 ${isDark ? '#60a5fa' : '#2563eb'},
+                      inset 0 0 0 1px ${isDark ? 'rgba(96, 165, 250, 0.22)' : 'rgba(37, 99, 235, 0.2)'};
+        }
+        .virtual-log-container .log-line.is-line-selected .log-line-num,
+        .virtual-log-container .log-line.is-range-selected .log-line-num {
+          opacity: 1 !important;
+          color: ${isDark ? '#93c5fd' : '#1d4ed8'} !important;
+          font-weight: 600;
+        }
+        .virtual-log-container .log-text-content::selection,
+        .virtual-log-container .log-text-content *::selection {
+          background-color: ${isDark ? 'rgba(59, 130, 246, 0.5)' : 'rgba(37, 99, 235, 0.26)'};
+          color: ${isDark ? '#ffffff' : 'inherit'};
+        }
       `}</style>
 
       {/* Pane Header Badge & Tab Switcher (if split view) */}
@@ -1250,15 +1403,69 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
             {t('idea.sourceRootTitle')}
           </Button>
 
-          {session.filePath && (
-            <Text
-              style={{ fontSize: 12, color: isDark ? '#94a3b8' : '#64748b' }}
-              ellipsis
-              title={session.filePath}
-            >
-              {session.filePath}
-            </Text>
-          )}
+          {session.type === 'remote' && session.remoteConfig && (() => {
+            const cfg = session.remoteConfig
+            const remoteUri = `ssh://${cfg.username}@${cfg.host}:${cfg.port || 22}${cfg.remotePath}`
+            const isLive =
+              session.remoteStatus === 'connected' || session.remoteStatus === 'connecting'
+            const statusColor =
+              session.remoteStatus === 'connected'
+                ? 'success'
+                : session.remoteStatus === 'connecting'
+                  ? 'processing'
+                  : session.remoteStatus === 'error'
+                    ? 'error'
+                    : 'default'
+            const statusText =
+              session.remoteStatus === 'connected'
+                ? 'Connected'
+                : session.remoteStatus === 'connecting'
+                  ? 'Connecting...'
+                  : session.remoteStatus === 'error'
+                    ? 'Error'
+                    : 'Disconnected'
+
+            return (
+              <Space size={6} align="center">
+                <Tooltip title={session.remoteStatusMessage || remoteUri}>
+                  <Tag
+                    color={statusColor}
+                    icon={session.remoteStatus === 'connecting' ? <LoadingOutlined /> : undefined}
+                    style={{ margin: 0, fontSize: 11 }}
+                  >
+                    {statusText}
+                  </Tag>
+                </Tooltip>
+                {isLive && onDisconnectRemote ? (
+                  <Tooltip title="Disconnect SSH">
+                    <Button
+                      size="small"
+                      danger
+                      icon={<DisconnectOutlined />}
+                      onClick={onDisconnectRemote}
+                    >
+                      Disconnect
+                    </Button>
+                  </Tooltip>
+                ) : (
+                  !isLive &&
+                  onReconnectRemote && (
+                    <Tooltip title="Reconnect SSH">
+                      <Button
+                        size="small"
+                        type="primary"
+                        ghost
+                        icon={<ReloadOutlined />}
+                        onClick={onReconnectRemote}
+                      >
+                        Reconnect
+                      </Button>
+                    </Tooltip>
+                  )
+                )}
+              </Space>
+            )
+          })()}
         </Space>
 
         <Space size="small">
@@ -1534,7 +1741,7 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
                       items: [
                         {
                           key: 'auto',
-                          label: `${t('header.autoDetected')} ${session.detectedFormat ? `(${session.detectedFormat.name})` : ''}`,
+                          label: `${t('header.autoDetected')} ${detectedFormat ? `(${detectedFormat.name})` : ''}`,
                           onClick: () => onUpdateSession({ selectedFormatId: 'auto' })
                         },
                         { type: 'divider' },
@@ -1907,6 +2114,7 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
       >
         <VirtualLogList
           lines={filteredLines}
+          sessionId={session.id}
           fontSize={session.fontSize}
           wordWrap={session.wordWrap}
           showLineNumbers={session.showLineNumbers}
@@ -1925,12 +2133,96 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
           }}
           onScroll={handleScroll}
           containerRef={logContainerRef}
+          selectionHandleRef={virtualListRef}
+          onSelectionChange={setSelectionSummary}
           isDark={isDark}
           expandedPayloadLines={expandedPayloadLines}
           onToggleExpandPayload={handleToggleExpandPayload}
           onOpenPayloadDrawer={handleOpenPayloadDrawer}
-          onHoverLine={(idx, text) => setLastHoveredLine({ originalIndex: idx, text })}
+          onHoverLine={handleHoverLine}
         />
+
+        {/* Floating Selection Action Bar (shown for multi-line or whole-line selections) */}
+        {selectionSummary.hasSelection &&
+          (selectionSummary.isMultiLine || selectionSummary.isWholeLineMode) && (
+            <div
+              role="status"
+              onMouseDown={(e) => e.preventDefault()}
+              style={{
+                position: 'absolute',
+                bottom: 14,
+                right: 20,
+                zIndex: 900,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                padding: '5px 10px',
+                borderRadius: 8,
+                background: isDark ? 'rgba(24, 24, 30, 0.92)' : 'rgba(255, 255, 255, 0.95)',
+                border: isDark
+                  ? '1px solid rgba(96, 165, 250, 0.35)'
+                  : '1px solid rgba(37, 99, 235, 0.28)',
+                boxShadow: isDark
+                  ? '0 8px 24px rgba(0, 0, 0, 0.55)'
+                  : '0 8px 24px rgba(15, 23, 42, 0.12)',
+                backdropFilter: 'blur(10px)',
+                userSelect: 'none',
+                WebkitUserSelect: 'none',
+                fontSize: 12
+              }}
+            >
+              <span
+                style={{
+                  fontWeight: 600,
+                  color: isDark ? '#93c5fd' : '#1d4ed8',
+                  whiteSpace: 'nowrap'
+                }}
+              >
+                {selectionSummary.lineCount === 1
+                  ? t('selection.oneLineSelected', { defaultValue: '1 line selected' })
+                  : t('selection.linesSelected', {
+                      count: selectionSummary.lineCount,
+                      defaultValue: '{{count}} lines selected'
+                    })}
+              </span>
+              <Button
+                type="primary"
+                size="small"
+                icon={<CopyOutlined />}
+                onClick={() => void copyLogSelection(false)}
+                style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                title={t('selection.copyTooltip', {
+                  defaultValue: 'Copy selected lines (Ctrl+C)'
+                })}
+              >
+                {t('selection.copy', { defaultValue: 'Copy' })}
+              </Button>
+              <Button
+                size="small"
+                onClick={() => void copyLogSelection(true)}
+                style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                title={t('selection.copyWithLineNumbersTooltip', {
+                  defaultValue: 'Copy selected lines with line numbers'
+                })}
+              >
+                {t('selection.copyWithLineNumbersShort', { defaultValue: 'Copy with #' })}
+              </Button>
+              <Button
+                type="text"
+                size="small"
+                icon={<CloseOutlined style={{ fontSize: 11 }} />}
+                onClick={() => virtualListRef.current?.clearSelection()}
+                aria-label="Clear selection"
+                title={t('selection.clearSelection', { defaultValue: 'Clear selection (Esc)' })}
+                style={{
+                  minWidth: 24,
+                  minHeight: 24,
+                  padding: 0,
+                  color: isDark ? '#a1a1aa' : '#64748b'
+                }}
+              />
+            </div>
+          )}
 
         {/* Floating Search Box (Ctrl+F / F3) */}
         {searchVisible && (
@@ -2330,8 +2622,91 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
             top: contextMenuPos.top,
             zIndex: 10000
           }}
+          onMouseDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
         >
+          {/* Copy Selection (when lines or text are selected) */}
+          {selectionSummary.hasSelection && (
+            <>
+              <div
+                className="menu-item"
+                onClick={() => {
+                  void copyLogSelection(false)
+                  setContextMenu(null)
+                }}
+              >
+                <Space size={6}>
+                  <CopyOutlined style={{ color: '#3b82f6' }} />
+                  <span>
+                    {selectionSummary.isMultiLine || selectionSummary.isWholeLineMode
+                      ? selectionSummary.lineCount === 1
+                        ? t('contextMenu.copySelectedOneLine', {
+                            defaultValue: 'Copy Selected Line'
+                          })
+                        : t('contextMenu.copySelectedLines', {
+                            count: selectionSummary.lineCount,
+                            defaultValue: 'Copy Selected Lines ({{count}})'
+                          })
+                      : t('contextMenu.copySelection', { defaultValue: 'Copy Selection' })}
+                  </span>
+                </Space>
+                <span
+                  style={{
+                    fontSize: 11,
+                    color: isDark ? '#71717a' : '#94a3b8',
+                    marginLeft: 12
+                  }}
+                >
+                  Ctrl+C
+                </span>
+              </div>
+              {(selectionSummary.isMultiLine || selectionSummary.isWholeLineMode) && (
+                <div
+                  className="menu-item"
+                  onClick={() => {
+                    void copyLogSelection(true)
+                    setContextMenu(null)
+                  }}
+                >
+                  <Space size={6}>
+                    <CopyOutlined style={{ color: '#60a5fa' }} />
+                    <span>
+                      {t('contextMenu.copySelectedWithLineNumbers', {
+                        defaultValue: 'Copy Selected with Line Numbers'
+                      })}
+                    </span>
+                  </Space>
+                </div>
+              )}
+            </>
+          )}
+
+          {/* Copy Clicked Line */}
+          <div
+            className="menu-item"
+            onClick={() => {
+              void copyTextToClipboard(contextMenu.lineText).then((ok) => {
+                if (ok) {
+                  message.success(t('common.copied', { defaultValue: 'Copied to clipboard' }))
+                }
+              })
+              setContextMenu(null)
+            }}
+          >
+            <Space size={6}>
+              <CopyOutlined style={{ color: isDark ? '#94a3b8' : '#64748b' }} />
+              <span>{t('contextMenu.copyLine', { defaultValue: 'Copy Line' })}</span>
+            </Space>
+          </div>
+
+          <div
+            style={{
+              height: 1,
+              background: isDark ? 'rgba(255, 255, 255, 0.15)' : 'rgba(0, 0, 0, 0.12)',
+              margin: '4px 0'
+            }}
+          />
+
           {/* Pin Line / Add Bookmark */}
           <div
             className="menu-item"
@@ -2677,6 +3052,37 @@ export const LogSingleViewer: React.FC<LogSingleViewerProps> = ({
             <Tag color="cyan" style={{ margin: 0, fontSize: 10 }}>
               {t('statusBar.fileUpdated', { time: session.updateTime, ago: timeAgoText })}
             </Tag>
+          )}
+          {session.type === 'remote' && session.remoteConfig && (
+            <Tooltip
+              title={
+                session.remoteStatusMessage ||
+                `ssh://${session.remoteConfig.username}@${session.remoteConfig.host}:${session.remoteConfig.port || 22}${session.remoteConfig.remotePath}`
+              }
+            >
+              <Tag
+                color={
+                  session.remoteStatus === 'connected'
+                    ? 'green'
+                    : session.remoteStatus === 'connecting'
+                      ? 'blue'
+                      : session.remoteStatus === 'error'
+                        ? 'red'
+                        : 'default'
+                }
+                style={{ margin: 0, fontSize: 10 }}
+              >
+                {session.remoteStatus === 'connected'
+                  ? t('statusBar.sshConnectedTag', {
+                      name: session.remoteConfig.name || session.remoteConfig.host
+                    })
+                  : session.remoteStatus === 'connecting'
+                    ? t('statusBar.sshConnectingTag', { defaultValue: 'SSH Connecting...' })
+                    : session.remoteStatus === 'error'
+                      ? t('statusBar.sshErrorTag', { defaultValue: 'SSH Error' })
+                      : t('statusBar.sshDisconnectedTag', { defaultValue: 'SSH Disconnected' })}
+              </Tag>
+            </Tooltip>
           )}
         </Space>
 
